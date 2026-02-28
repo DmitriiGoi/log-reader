@@ -1,0 +1,95 @@
+---
+# ═══ CDC cluster (auto-detect) service account ═══
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: log-explorer
+  namespace: default
+  labels:
+    app.kubernetes.io/name: log-explorer
+    app.kubernetes.io/component: service-account
+
+---
+# ═══ WDC cluster (token-based) service account ═══
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: log-explorer-wdc
+  namespace: default
+  labels:
+    app.kubernetes.io/name: log-explorer
+    app.kubernetes.io/component: service-account
+
+---
+# Long-lived token for the WDC service account.
+# Kubernetes auto-populates the token field when this Secret is created.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: log-explorer-wdc-token
+  namespace: default
+  labels:
+    app.kubernetes.io/name: log-explorer
+  annotations:
+    kubernetes.io/service-account.name: log-explorer-wdc
+type: kubernetes.io/service-account-token
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: log-explorer
+  labels:
+    app.kubernetes.io/name: log-explorer
+    app.kubernetes.io/component: rbac
+rules:
+  # Read pods and pod logs across all namespaces
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+
+  # Exec into pods: both create (initiate) and get (websocket upgrade) are required
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+
+  # List namespaces for the sidebar filter
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+
+---
+# Bind ClusterRole to the CDC service account (auto-detect)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: log-explorer
+  labels:
+    app.kubernetes.io/name: log-explorer
+    app.kubernetes.io/component: rbac
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: log-explorer
+subjects:
+  - kind: ServiceAccount
+    name: log-explorer
+    namespace: default
+
+---
+# Bind ClusterRole to the WDC service account (token-based)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: log-explorer-wdc
+  labels:
+    app.kubernetes.io/name: log-explorer
+    app.kubernetes.io/component: rbac
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: log-explorer
+subjects:
+  - kind: ServiceAccount
+    name: log-explorer-wdc
+    namespace: default

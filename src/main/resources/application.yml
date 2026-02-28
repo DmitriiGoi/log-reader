@@ -1,0 +1,44 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: kubelog-explorer
+  cache:
+    type: caffeine
+    caffeine:
+      spec: maximumSize=500,expireAfterWrite=30s
+  thymeleaf:
+    cache: false
+
+# Actuator for K8s probes
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: always
+
+# KubeLog multi-cluster configuration
+kubelog:
+  clusters:
+    # CDC (primary datacenter) - auto-detected from in-cluster SA or ~/.kube/config
+    cdc:
+      auto-detect: true
+    # WDC (disaster recovery datacenter) - explicit token-based connection
+    # For testing: points to the same physical cluster but uses a separate SA token
+    wdc:
+      auto-detect: false
+      url: ${WDC_URL:https://kubernetes.default.svc:443}
+      token: ${WDC_TOKEN:}
+      trust-certs: true
+  default-namespace-regex: ".*"
+
+logging:
+  level:
+    com.kubelog: DEBUG
+    io.fabric8.kubernetes.client: WARN

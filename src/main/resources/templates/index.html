@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <title>KubeLog Explorer</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = { darkMode: 'class', theme: { extend: { fontFamily: { mono: ['JetBrains Mono','Fira Code','monospace'] } } } }
+    </script>
+    <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+    <script src="https://unpkg.com/htmx-ext-sse@2.2.2/sse.js"></script>
+    <style>
+        .terminal-scroll::-webkit-scrollbar { width: 8px; }
+        .terminal-scroll::-webkit-scrollbar-track { background: #1e1e2e; }
+        .terminal-scroll::-webkit-scrollbar-thumb { background: #45475a; border-radius: 4px; }
+        .terminal-scroll::-webkit-scrollbar-thumb:hover { background: #585b70; }
+        .sse-connected { background-color: #a6e3a1; }
+        .sse-disconnected { background-color: #f38ba8; }
+        .log-line:hover { background-color: rgba(69,71,90,0.3); }
+        .tab-active { border-bottom: 2px solid #89b4fa; color: #89b4fa; }
+        .match-highlight { background-color: rgba(250,179,135,0.2); }
+        .context-focus { background-color: rgba(250,179,135,0.35); border-left: 3px solid #fab387; }
+        .ctx-line-num { user-select: none; }
+    </style>
+</head>
+<body class="bg-gray-950 text-gray-200 h-screen flex flex-col overflow-hidden">
+
+<!-- ═══ HEADER ═══ -->
+<header class="bg-gray-900 border-b border-gray-800 px-4 py-2 flex items-center justify-between shrink-0">
+    <div class="flex items-center gap-3">
+        <div class="w-8 h-8 bg-blue-600 rounded flex items-center justify-center font-bold text-sm">KL</div>
+        <h1 class="text-lg font-semibold text-gray-100">KubeLog Explorer</h1>
+    </div>
+    <div class="flex items-center gap-4">
+        <span class="text-xs text-gray-400">Clusters:</span>
+        <div id="clusterCheckboxes" class="flex items-center gap-3">
+            <label th:each="c : ${clusters}" class="flex items-center gap-1 text-sm text-gray-200">
+                <input type="checkbox" class="cluster-cb rounded" th:value="${c}" checked onchange="onClusterChange()"/>
+                <span th:text="${c}"/>
+            </label>
+        </div>
+        <div class="w-px h-5 bg-gray-700"></div>
+        <div class="flex items-center gap-1.5">
+            <div id="sseStatus" class="w-2.5 h-2.5 rounded-full sse-disconnected"></div>
+            <span id="sseStatusText" class="text-xs text-gray-400">Idle</span>
+        </div>
+    </div>
+</header>
+
+<!-- ═══ MAIN LAYOUT ═══ -->
+<div class="flex flex-1 overflow-hidden">
+
+    <!-- ─── SIDEBAR ─── -->
+    <aside class="w-80 bg-gray-900 border-r border-gray-800 flex flex-col shrink-0">
+        <div class="p-3 border-b border-gray-800 space-y-2">
+            <h2 class="text-xs font-semibold text-gray-400 uppercase tracking-wider">Pod Filters</h2>
+            <label class="text-xs text-gray-400">Namespace:</label>
+            <select id="nsSelect"
+                    class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-200 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    onchange="refreshPods()">
+                <option value="__all__">All namespaces</option>
+            </select>
+            <input id="podFilter" type="text" placeholder="Pod name regex"
+                   class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-200 placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                   value=".*" onkeyup="debounceRefreshPods()"/>
+            <button onclick="refreshPods()"
+                    class="w-full bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded px-3 py-1.5 transition-colors">
+                Refresh Pods
+            </button>
+        </div>
+        <div class="flex-1 overflow-y-auto p-2" id="podListContainer">
+            <div class="text-xs text-gray-500 p-2">Loading pods...</div>
+        </div>
+        <div class="p-2 border-t border-gray-800">
+            <span id="podCount" class="text-xs text-gray-500">0 pods</span>
+            <span class="text-xs text-gray-600 float-right">auto-refresh: 30s</span>
+        </div>
+    </aside>
+
+    <!-- ─── MAIN CONTENT ─── -->
+    <main class="flex-1 flex flex-col overflow-hidden">
+        <!-- Tab bar -->
+        <div class="flex border-b border-gray-800 bg-gray-900 shrink-0">
+            <button id="tabLogSearch" onclick="switchTab('logSearch')"
+                    class="px-4 py-2.5 text-sm font-medium text-gray-300 hover:text-white transition-colors tab-active">
+                Log Search</button>
+            <button id="tabContext" onclick="switchTab('context')"
+                    class="px-4 py-2.5 text-sm font-medium text-gray-500 hover:text-white transition-colors hidden">
+                Log Context</button>
+            <button id="tabLive" onclick="switchTab('live')"
+                    class="px-4 py-2.5 text-sm font-medium text-gray-500 hover:text-white transition-colors">
+                Live Logs</button>
+            <button id="tabFiles" onclick="switchTab('files')"
+                    class="px-4 py-2.5 text-sm font-medium text-gray-500 hover:text-white transition-colors">
+                File Browser</button>
+            <div class="flex-1 flex items-center justify-end px-4">
+                <span id="currentPodLabel" class="text-xs text-gray-500 font-mono truncate max-w-md">No pod selected</span>
+            </div>
+        </div>
+
+        <!-- ═══ TAB: Log Search ═══ -->
+        <div id="panelLogSearch" class="flex-1 flex flex-col overflow-hidden">
+            <div class="flex items-center gap-3 px-4 py-2 bg-gray-900/50 border-b border-gray-800 shrink-0 flex-wrap">
+                <label class="text-xs text-gray-400">Container regex:</label>
+                <input id="searchContainerRegex" type="text" value=".*" placeholder="api-server.*"
+                       class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 w-36 focus:outline-none focus:ring-1 focus:ring-blue-500"/>
+                <label class="text-xs text-gray-400">Content / Request ID:</label>
+                <input id="searchContentRegex" type="text" placeholder="req-abc-123|ERROR.*timeout"
+                       class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 flex-1 min-w-[200px] focus:outline-none focus:ring-1 focus:ring-blue-500"/>
+                <button onclick="startLogSearch()"
+                        class="bg-orange-600 hover:bg-orange-700 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Search All Clusters</button>
+                <button onclick="stopSearch(); clearTerminal('searchOutput')"
+                        class="bg-gray-700 hover:bg-gray-600 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Clear</button>
+                <span id="searchMatchCount" class="text-xs text-gray-500 font-mono"></span>
+            </div>
+            <div id="searchOutput"
+                 class="flex-1 bg-gray-950 font-mono text-xs leading-5 p-3 overflow-y-auto terminal-scroll whitespace-pre-wrap break-all">
+                <span class="text-gray-600">Enter a request ID or content regex, select a namespace, and click "Search All Clusters".<br/>Scans the full container log (no tail limit). Click any match to see surrounding context.</span>
+            </div>
+        </div>
+
+        <!-- ═══ TAB: Log Context Viewer ═══ -->
+        <div id="panelContext" class="flex-1 flex flex-col overflow-hidden hidden">
+            <div class="flex items-center gap-3 px-4 py-2 bg-gray-900/50 border-b border-gray-800 shrink-0">
+                <button onclick="switchTab('logSearch')"
+                        class="bg-gray-700 hover:bg-gray-600 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    &larr; Back to Search</button>
+                <span id="ctxPodLabel" class="text-xs text-blue-400 font-mono truncate"></span>
+                <div class="flex-1"></div>
+                <button onclick="loadMoreContext('up')"
+                        class="bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Load 20 more above</button>
+                <button onclick="loadMoreContext('down')"
+                        class="bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Load 20 more below</button>
+                <span id="ctxRangeLabel" class="text-xs text-gray-500 font-mono"></span>
+            </div>
+            <div id="contextOutput"
+                 class="flex-1 bg-gray-950 font-mono text-xs leading-5 overflow-y-auto terminal-scroll">
+            </div>
+        </div>
+
+        <!-- ═══ TAB: Live Logs ═══ -->
+        <div id="panelLive" class="flex-1 flex flex-col overflow-hidden hidden">
+            <div class="flex items-center gap-3 px-4 py-2 bg-gray-900/50 border-b border-gray-800 shrink-0">
+                <label class="text-xs text-gray-400">Container:</label>
+                <select id="containerSelect"
+                        class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 focus:outline-none focus:ring-1 focus:ring-blue-500">
+                    <option value="">-- select pod first --</option>
+                </select>
+                <label class="text-xs text-gray-400">Tail:</label>
+                <input id="tailLines" type="number" value="100" min="0" max="10000"
+                       class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 w-20 focus:outline-none focus:ring-1 focus:ring-blue-500"/>
+                <button onclick="startLogStream()"
+                        class="bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Start Stream</button>
+                <button onclick="stopLogStream()"
+                        class="bg-red-600 hover:bg-red-700 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Stop</button>
+                <button onclick="clearTerminal('logOutput')"
+                        class="bg-gray-700 hover:bg-gray-600 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Clear</button>
+                <div class="flex-1"></div>
+                <label class="flex items-center gap-1.5 text-xs text-gray-400">
+                    <input id="autoScroll" type="checkbox" checked class="rounded"/> Auto-scroll
+                </label>
+                <span id="logLineCount" class="text-xs text-gray-500 font-mono">0 lines</span>
+            </div>
+            <div id="logOutput"
+                 class="flex-1 bg-gray-950 font-mono text-xs leading-5 p-3 overflow-y-auto terminal-scroll whitespace-pre-wrap break-all">
+                <span class="text-gray-600">Select a pod from the sidebar, then click "Start Stream".</span>
+            </div>
+        </div>
+
+        <!-- ═══ TAB: File Browser ═══ -->
+        <div id="panelFiles" class="flex-1 flex flex-col overflow-hidden hidden">
+            <div class="flex items-center gap-3 px-4 py-2 bg-gray-900/50 border-b border-gray-800 shrink-0 flex-wrap">
+                <label class="text-xs text-gray-400">Container:</label>
+                <select id="fileContainerSelect"
+                        class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 focus:outline-none focus:ring-1 focus:ring-blue-500">
+                    <option value="">-- select pod first --</option>
+                </select>
+                <label class="text-xs text-gray-400">Directory:</label>
+                <input id="fileDirInput" type="text" value="/tmp/testdata" placeholder="/var/log"
+                       class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 w-48 focus:outline-none focus:ring-1 focus:ring-blue-500"/>
+                <button onclick="browseDirectory()"
+                        class="bg-purple-600 hover:bg-purple-700 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Browse</button>
+                <div class="w-px h-5 bg-gray-700"></div>
+                <label class="text-xs text-gray-400">Content grep:</label>
+                <input id="fileContentInput" type="text" placeholder="ERROR|WARN"
+                       class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 w-36 focus:outline-none focus:ring-1 focus:ring-blue-500"/>
+                <button onclick="startFileSearch()"
+                        class="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Grep Files</button>
+                <button onclick="clearTerminal('fileOutput'); document.getElementById('fileListTable').innerHTML=''"
+                        class="bg-gray-700 hover:bg-gray-600 text-white text-xs font-medium rounded px-3 py-1.5 transition-colors">
+                    Clear</button>
+            </div>
+            <div id="fileListTable" class="shrink-0 max-h-60 overflow-y-auto bg-gray-900/30 border-b border-gray-800"></div>
+            <div id="fileOutput"
+                 class="flex-1 bg-gray-950 font-mono text-xs leading-5 p-3 overflow-y-auto terminal-scroll whitespace-pre-wrap break-all">
+                <span class="text-gray-600">Select a pod, enter a directory path, and click "Browse" to see files inside the pod.</span>
+            </div>
+        </div>
+    </main>
+</div>
+
+<!-- ═══ JAVASCRIPT ═══ -->
+<script th:inline="javascript">
+    const DEFAULT_NAMESPACE = /*[[${defaultNamespace}]]*/ 'default';
+    const ALL_CLUSTERS = /*[[${clusters}]]*/ [];
+
+    // ── State ──
+    let currentPod = null;
+    let logEventSource = null;
+    let searchEventSource = null;
+    let fileEventSource = null;
+    let refreshTimer = null;
+    let debounceTimer = null;
+    let logLineCounter = 0;
+    let searchMatchCounter = 0;
+
+    // Context viewer state
+    let ctxLogLines = [];       // full log text split into lines
+    let ctxFocusLine = 0;       // the matched line index
+    let ctxRangeStart = 0;      // currently visible start
+    let ctxRangeEnd = 0;        // currently visible end
+    let ctxMeta = {};           // {cluster, ns, pod, container}
+
+    // ── Cluster helpers ──
+    function getSelectedClusters() {
+        return [...document.querySelectorAll('.cluster-cb:checked')].map(cb => cb.value);
+    }
+    function onClusterChange() { loadNamespaces(); refreshPods(); }
+
+    // ── Namespace loading ──
+    function loadNamespaces() {
+        const clusters = getSelectedClusters();
+        if (clusters.length === 0) return;
+        const params = new URLSearchParams();
+        clusters.forEach(c => params.append('clusters', c));
+        fetch(`/api/namespaces/all?${params}`)
+            .then(r => r.json())
+            .then(namespaces => {
+                const sel = document.getElementById('nsSelect');
+                const prev = sel.value;
+                sel.innerHTML = '<option value="__all__">All namespaces</option>';
+                namespaces.forEach(ns => {
+                    const opt = document.createElement('option');
+                    opt.value = ns; opt.textContent = ns;
+                    if (ns === DEFAULT_NAMESPACE) opt.selected = true;
+                    sel.appendChild(opt);
+                });
+                if (prev && prev !== '__all__') {
+                    const found = [...sel.options].find(o => o.value === prev);
+                    if (found) sel.value = prev;
+                }
+            }).catch(e => console.error('Failed to load namespaces:', e));
+    }
+
+    // ── Pod Discovery ──
+    function refreshPods() {
+        const clusters = getSelectedClusters();
+        const nsVal = document.getElementById('nsSelect').value;
+        const nsRegex = nsVal === '__all__' ? '.*' : '^' + escapeRegex(nsVal) + '$';
+        const podRegex = document.getElementById('podFilter').value || '.*';
+        const fetches = clusters.map(cluster => {
+            const params = new URLSearchParams({ cluster, nsRegex, podRegex });
+            return fetch(`/api/pods?${params}`).then(r => r.json()).catch(() => []);
+        });
+        Promise.all(fetches).then(results => renderPodList(results.flat()));
+    }
+    function debounceRefreshPods() { clearTimeout(debounceTimer); debounceTimer = setTimeout(refreshPods, 400); }
+    function escapeRegex(str) { return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+    function renderPodList(pods) {
+        const container = document.getElementById('podListContainer');
+        document.getElementById('podCount').textContent = `${pods.length} pod(s)`;
+        if (pods.length === 0) { container.innerHTML = '<div class="text-xs text-gray-500 p-2">No pods found.</div>'; return; }
+        const grouped = {};
+        pods.forEach(p => { const key = `${p.cluster} / ${p.namespace}`; if (!grouped[key]) grouped[key] = []; grouped[key].push(p); });
+        let html = '';
+        for (const [group, groupPods] of Object.entries(grouped)) {
+            html += `<div class="mb-2"><div class="text-xs font-semibold text-gray-400 px-2 py-1 bg-gray-800/50 rounded">${escHtml(group)}</div>`;
+            for (const pod of groupPods) {
+                const sc = pod.phase === 'Running' ? 'bg-green-500' : pod.phase === 'Pending' ? 'bg-yellow-500' : pod.phase === 'Succeeded' ? 'bg-blue-500' : 'bg-red-500';
+                const isSel = currentPod && currentPod.name === pod.name && currentPod.namespace === pod.namespace && currentPod.cluster === pod.cluster;
+                const selCls = isSel ? 'bg-blue-900/30 ring-1 ring-blue-500/50' : 'hover:bg-gray-800';
+                html += `<div class="flex items-center gap-2 px-2 py-1.5 cursor-pointer rounded text-xs ${selCls} transition-colors"
+                              onclick='selectPod(${JSON.stringify(pod).replace(/'/g, "&#39;")})'>
+                    <div class="w-2 h-2 rounded-full ${sc} shrink-0"></div>
+                    <div class="truncate flex-1"><div class="text-gray-200 truncate">${escHtml(pod.name)}</div>
+                    <div class="text-gray-500 text-[10px]">${escHtml(pod.cluster)} | ${pod.containers.length} container(s)</div></div></div>`;
+            }
+            html += '</div>';
+        }
+        container.innerHTML = html;
+    }
+
+    function selectPod(pod) {
+        currentPod = pod;
+        document.getElementById('currentPodLabel').textContent = `${pod.cluster} / ${pod.namespace} / ${pod.name}`;
+        const options = pod.containers.map(c => `<option value="${escHtml(c)}">${escHtml(c)}</option>`).join('');
+        document.getElementById('containerSelect').innerHTML = options;
+        document.getElementById('fileContainerSelect').innerHTML = options;
+        refreshPods();
+    }
+
+    // ── Tab Switching ──
+    function switchTab(tab) {
+        const tabs = { logSearch: 'panelLogSearch', context: 'panelContext', live: 'panelLive', files: 'panelFiles' };
+        const btns = { logSearch: 'tabLogSearch', context: 'tabContext', live: 'tabLive', files: 'tabFiles' };
+        Object.keys(tabs).forEach(t => {
+            document.getElementById(tabs[t]).classList.toggle('hidden', t !== tab);
+            const btn = document.getElementById(btns[t]);
+            btn.classList.toggle('tab-active', t === tab);
+            btn.classList.toggle('text-gray-500', t !== tab);
+            btn.classList.toggle('text-gray-300', t === tab);
+        });
+    }
+
+    // ═══ LOG SEARCH (cross-cluster, full log) ═══
+    function startLogSearch() {
+        stopSearch();
+        const clusters = getSelectedClusters();
+        const nsVal = document.getElementById('nsSelect').value;
+        const ns = nsVal === '__all__' ? 'default' : nsVal;
+        const containerRegex = document.getElementById('searchContainerRegex').value || '.*';
+        const contentRegex = document.getElementById('searchContentRegex').value;
+        if (!contentRegex) { alert('Enter a content / request ID regex to search for.'); return; }
+        if (nsVal === '__all__') { alert('Select a specific namespace for log search.'); return; }
+
+        searchMatchCounter = 0;
+        const output = document.getElementById('searchOutput');
+        output.innerHTML = '';
+        document.getElementById('searchMatchCount').textContent = '';
+        appendLine(output, `Searching across ${clusters.length} cluster(s) in namespace "${ns}" -- full log scan...`, 'text-orange-400');
+
+        const params = new URLSearchParams({ ns, containerRegex, contentRegex });
+        clusters.forEach(c => params.append('clusters', c));
+        searchEventSource = new EventSource(`/api/logs/search?${params}`);
+        updateSseStatus(true, 'Searching...');
+
+        searchEventSource.addEventListener('cluster-start', e => {
+            appendLine(output, '\n' + e.data, 'text-orange-400 font-bold');
+        });
+        searchEventSource.addEventListener('pod-start', e => {
+            // data is "cluster|ns|pod|container|display text"
+            const parts = e.data.split('|', 5);
+            appendLine(output, parts[4] || e.data, 'text-blue-400');
+        });
+        searchEventSource.addEventListener('match', e => {
+            // data is "cluster|ns|pod|container|lineNum|lineContent"
+            const firstPipe = e.data.indexOf('|');
+            const secondPipe = e.data.indexOf('|', firstPipe + 1);
+            const thirdPipe = e.data.indexOf('|', secondPipe + 1);
+            const fourthPipe = e.data.indexOf('|', thirdPipe + 1);
+            const fifthPipe = e.data.indexOf('|', fourthPipe + 1);
+
+            const cluster = e.data.substring(0, firstPipe);
+            const ns = e.data.substring(firstPipe + 1, secondPipe);
+            const pod = e.data.substring(secondPipe + 1, thirdPipe);
+            const container = e.data.substring(thirdPipe + 1, fourthPipe);
+            const lineNum = parseInt(e.data.substring(fourthPipe + 1, fifthPipe));
+            const lineContent = e.data.substring(fifthPipe + 1);
+
+            searchMatchCounter++;
+            document.getElementById('searchMatchCount').textContent = `${searchMatchCounter} match(es)`;
+
+            const div = document.createElement('div');
+            div.className = 'log-line match-highlight text-green-300 cursor-pointer hover:ring-1 hover:ring-orange-500/50 px-1 rounded';
+            div.textContent = `[line ${lineNum}] ${lineContent}`;
+            div.title = 'Click to view surrounding context';
+            div.onclick = () => openContextViewer(cluster, ns, pod, container, lineNum);
+            output.appendChild(div);
+            autoScrollIfEnabled(output);
+        });
+        searchEventSource.addEventListener('info', e => { appendLine(output, e.data, 'text-gray-400'); });
+        searchEventSource.addEventListener('error', e => { if (e.data) appendLine(output, e.data, 'text-red-400'); });
+        searchEventSource.addEventListener('done', e => {
+            appendLine(output, '\n' + e.data, 'text-orange-400 font-bold');
+            searchEventSource.close(); searchEventSource = null;
+            updateSseStatus(false, 'Done');
+        });
+        searchEventSource.onerror = () => {
+            appendLine(output, '[Connection lost]', 'text-yellow-400');
+            if (searchEventSource) { searchEventSource.close(); searchEventSource = null; }
+            updateSseStatus(false, 'Error');
+        };
+    }
+    function stopSearch() { if (searchEventSource) { searchEventSource.close(); searchEventSource = null; updateSseStatus(false, 'Stopped'); } }
+
+    // ═══ CONTEXT VIEWER ═══
+    function openContextViewer(cluster, ns, pod, container, lineNum) {
+        ctxMeta = { cluster, ns, pod, container };
+        ctxFocusLine = lineNum;
+
+        // Show the context tab
+        document.getElementById('tabContext').classList.remove('hidden');
+        switchTab('context');
+        document.getElementById('ctxPodLabel').textContent = `${cluster} / ${ns} / ${pod} (${container})`;
+        document.getElementById('contextOutput').innerHTML = '<div class="p-3 text-gray-400">Loading full log...</div>';
+
+        // Fetch full log
+        const params = new URLSearchParams({ cluster, ns, pod, container });
+        fetch(`/api/logs/full?${params}`)
+            .then(r => r.text())
+            .then(text => {
+                ctxLogLines = text.split('\n');
+                // Initial window: focusLine +/- 20
+                ctxRangeStart = Math.max(0, ctxFocusLine - 20);
+                ctxRangeEnd = Math.min(ctxLogLines.length - 1, ctxFocusLine + 20);
+                renderContext();
+            })
+            .catch(e => {
+                document.getElementById('contextOutput').innerHTML =
+                    `<div class="p-3 text-red-400">Failed to load log: ${e.message}</div>`;
+            });
+    }
+
+    function renderContext() {
+        const output = document.getElementById('contextOutput');
+        output.innerHTML = '';
+
+        const atTop = ctxRangeStart === 0;
+        const atBottom = ctxRangeEnd >= ctxLogLines.length - 1;
+
+        document.getElementById('ctxRangeLabel').textContent =
+            `lines ${ctxRangeStart}-${ctxRangeEnd} of ${ctxLogLines.length}`;
+
+        for (let i = ctxRangeStart; i <= ctxRangeEnd && i < ctxLogLines.length; i++) {
+            const div = document.createElement('div');
+            const isFocus = i === ctxFocusLine;
+            div.className = isFocus
+                ? 'context-focus px-2 py-0.5 flex gap-2'
+                : 'log-line px-2 py-0.5 flex gap-2';
+
+            const numSpan = document.createElement('span');
+            numSpan.className = 'ctx-line-num text-gray-600 w-12 text-right shrink-0 select-none';
+            numSpan.textContent = String(i);
+
+            const textSpan = document.createElement('span');
+            textSpan.className = isFocus ? 'text-orange-300' : 'text-gray-300';
+            textSpan.textContent = ctxLogLines[i];
+
+            div.appendChild(numSpan);
+            div.appendChild(textSpan);
+            output.appendChild(div);
+        }
+
+        // Scroll to the focus line (roughly in the middle of the view)
+        requestAnimationFrame(() => {
+            const focusIdx = ctxFocusLine - ctxRangeStart;
+            const children = output.children;
+            if (children[focusIdx]) {
+                children[focusIdx].scrollIntoView({ block: 'center', behavior: 'smooth' });
+            }
+        });
+    }
+
+    function loadMoreContext(direction) {
+        if (direction === 'up') {
+            ctxRangeStart = Math.max(0, ctxRangeStart - 20);
+        } else {
+            ctxRangeEnd = Math.min(ctxLogLines.length - 1, ctxRangeEnd + 20);
+        }
+        renderContext();
+        if (direction === 'up') {
+            document.getElementById('contextOutput').scrollTop = 0;
+        }
+    }
+
+    // ═══ LIVE LOG STREAMING ═══
+    function startLogStream() {
+        if (!currentPod) { alert('Select a pod first.'); return; }
+        stopLogStream();
+        const container = document.getElementById('containerSelect').value;
+        const tailLines = document.getElementById('tailLines').value || 100;
+        const params = new URLSearchParams({ cluster: currentPod.cluster, ns: currentPod.namespace, pod: currentPod.name, container, tailLines });
+        logLineCounter = 0;
+        const output = document.getElementById('logOutput');
+        output.innerHTML = '';
+        appendLine(output, `Connecting to ${currentPod.cluster}/${currentPod.namespace}/${currentPod.name}...`, 'text-blue-400');
+        logEventSource = new EventSource(`/api/logs/stream?${params}`);
+        updateSseStatus(true, 'Streaming');
+        logEventSource.addEventListener('log', e => {
+            appendLine(output, e.data, 'text-gray-300'); logLineCounter++;
+            document.getElementById('logLineCount').textContent = `${logLineCounter} lines`;
+            autoScrollIfEnabled(output);
+        });
+        logEventSource.addEventListener('error', e => { if (e.data) appendLine(output, e.data, 'text-red-400'); });
+        logEventSource.onerror = () => { updateSseStatus(false, 'Disconnected'); };
+        logEventSource.onopen = () => { updateSseStatus(true, 'Streaming'); };
+    }
+    function stopLogStream() {
+        if (logEventSource) { logEventSource.close(); logEventSource = null; updateSseStatus(false, 'Stopped');
+            appendLine(document.getElementById('logOutput'), '[Stream stopped]', 'text-yellow-400'); }
+    }
+
+    // ═══ FILE BROWSER ═══
+    function browseDirectory() {
+        if (!currentPod) { alert('Select a pod first.'); return; }
+        const container = document.getElementById('fileContainerSelect').value;
+        const dir = document.getElementById('fileDirInput').value || '/var/log';
+        const params = new URLSearchParams({ cluster: currentPod.cluster, ns: currentPod.namespace, pod: currentPod.name, container, dir });
+        const table = document.getElementById('fileListTable');
+        table.innerHTML = '<div class="p-2 text-xs text-gray-400">Loading...</div>';
+        document.getElementById('fileOutput').innerHTML = '';
+        const lines = [];
+        const es = new EventSource(`/api/files/list?${params}`);
+        es.addEventListener('file', e => { lines.push(e.data); });
+        es.addEventListener('done', () => { es.close(); renderFileTable(lines, dir); });
+        es.addEventListener('error', e => { es.close(); table.innerHTML = `<div class="p-2 text-xs text-red-400">Error: ${e.data||'Connection failed'}</div>`; });
+        es.onerror = () => es.close();
+    }
+
+    function renderFileTable(lines, dir) {
+        const table = document.getElementById('fileListTable');
+        const files = [];
+        for (const line of lines) {
+            if (line.startsWith('total ') || line.length < 10) continue;
+            const parts = line.trim().split(/\s+/);
+            if (parts.length < 7) continue;
+            if (parts[0].startsWith('d')) continue;
+            const size = parts[4] || parts[3];
+            const dateParts = parts.slice(5, parts.length - 1).join(' ');
+            const name = parts[parts.length - 1];
+            files.push({ name, size, date: dateParts, fullPath: dir.replace(/\/+$/, '') + '/' + name });
+        }
+        if (files.length === 0) { table.innerHTML = '<div class="p-2 text-xs text-gray-500">No files found.</div>'; return; }
+        let html = '<table class="w-full text-xs"><thead><tr class="text-gray-400 border-b border-gray-800"><th class="px-3 py-1.5 text-left">File</th><th class="px-3 py-1.5 text-right">Size</th><th class="px-3 py-1.5 text-left">Date</th><th class="px-3 py-1.5 text-center">Actions</th></tr></thead><tbody>';
+        for (const f of files) {
+            html += `<tr class="border-b border-gray-800/50 hover:bg-gray-800/30">
+                <td class="px-3 py-1.5 text-gray-200 font-mono">${escHtml(f.name)}</td>
+                <td class="px-3 py-1.5 text-right text-gray-400">${escHtml(f.size)}</td>
+                <td class="px-3 py-1.5 text-gray-400">${escHtml(f.date)}</td>
+                <td class="px-3 py-1.5 text-center space-x-1">
+                    <button onclick="previewFile('${escAttr(f.fullPath)}')" class="text-cyan-400 hover:underline">Preview</button>
+                    <button onclick="viewFullFile('${escAttr(f.fullPath)}')" class="text-blue-400 hover:underline">View</button>
+                    <a href="${buildDownloadUrl(f.fullPath)}" class="text-green-400 hover:underline">Download</a>
+                </td></tr>`;
+        }
+        html += '</tbody></table>';
+        table.innerHTML = html;
+    }
+
+    function buildDownloadUrl(filePath) {
+        if (!currentPod) return '#';
+        return `/api/files/download?${new URLSearchParams({ cluster: currentPod.cluster, ns: currentPod.namespace, pod: currentPod.name, container: document.getElementById('fileContainerSelect').value, filePath })}`;
+    }
+    function previewFile(filePath) {
+        if (!currentPod) return;
+        const params = new URLSearchParams({ cluster: currentPod.cluster, ns: currentPod.namespace, pod: currentPod.name, container: document.getElementById('fileContainerSelect').value, filePath, lines: 20 });
+        const output = document.getElementById('fileOutput'); output.innerHTML = '';
+        appendLine(output, `--- Preview: ${filePath} (first 20 lines) ---`, 'text-cyan-400 font-bold');
+        const es = new EventSource(`/api/files/preview?${params}`);
+        es.addEventListener('line', e => { appendLine(output, e.data, 'text-gray-300'); autoScrollIfEnabled(output); });
+        es.addEventListener('done', () => { appendLine(output, '--- End preview ---', 'text-cyan-400'); es.close(); });
+        es.addEventListener('error', e => { if (e.data) appendLine(output, e.data, 'text-red-400'); es.close(); });
+        es.onerror = () => es.close();
+    }
+    function viewFullFile(filePath) {
+        if (!currentPod) return;
+        const params = new URLSearchParams({ cluster: currentPod.cluster, ns: currentPod.namespace, pod: currentPod.name, container: document.getElementById('fileContainerSelect').value, filePath });
+        const output = document.getElementById('fileOutput'); output.innerHTML = '';
+        appendLine(output, `--- Full file: ${filePath} ---`, 'text-cyan-400 font-bold');
+        const es = new EventSource(`/api/files/view?${params}`);
+        es.addEventListener('line', e => { appendLine(output, e.data, 'text-gray-300'); autoScrollIfEnabled(output); });
+        es.addEventListener('done', e => { appendLine(output, `--- ${e.data} ---`, 'text-cyan-400'); es.close(); });
+        es.addEventListener('error', e => { if (e.data) appendLine(output, e.data, 'text-red-400'); es.close(); });
+        es.onerror = () => es.close();
+    }
+    function startFileSearch() {
+        if (!currentPod) { alert('Select a pod first.'); return; }
+        if (fileEventSource) { fileEventSource.close(); fileEventSource = null; }
+        const container = document.getElementById('fileContainerSelect').value;
+        const dir = document.getElementById('fileDirInput').value || '/var/log';
+        const content = document.getElementById('fileContentInput').value;
+        const path = dir.endsWith('/') ? dir + '*' : dir + '/*';
+        const params = new URLSearchParams({ cluster: currentPod.cluster, ns: currentPod.namespace, pod: currentPod.name, container, path });
+        if (content) params.set('content', content);
+        const output = document.getElementById('fileOutput'); output.innerHTML = '';
+        appendLine(output, `Grepping in ${currentPod.name}:${dir} for "${content}"...`, 'text-purple-400');
+        fileEventSource = new EventSource(`/api/files/search?${params}`);
+        fileEventSource.addEventListener('info', e => appendLine(output, e.data, 'text-blue-400'));
+        fileEventSource.addEventListener('result', e => {
+            const div = document.createElement('div');
+            div.className = 'log-line text-green-400 cursor-pointer hover:underline';
+            div.textContent = e.data; div.onclick = () => viewFullFile(e.data);
+            output.appendChild(div); autoScrollIfEnabled(output);
+        });
+        fileEventSource.addEventListener('done', e => { appendLine(output, e.data, 'text-blue-400'); fileEventSource.close(); fileEventSource = null; });
+        fileEventSource.addEventListener('error', e => { if (e.data) appendLine(output, e.data, 'text-red-400'); fileEventSource.close(); fileEventSource = null; });
+        fileEventSource.onerror = () => { if (fileEventSource) { fileEventSource.close(); fileEventSource = null; } };
+    }
+
+    // ── Utilities ──
+    function appendLine(container, text, cssClass) {
+        const div = document.createElement('div'); div.className = `log-line ${cssClass || ''}`; div.textContent = text;
+        container.appendChild(div);
+        while (container.children.length > 10000) container.removeChild(container.firstChild);
+        autoScrollIfEnabled(container);
+    }
+    function clearTerminal(id) { document.getElementById(id).innerHTML = ''; logLineCounter = 0;
+        const lc = document.getElementById('logLineCount'); if (lc) lc.textContent = '0 lines'; }
+    function autoScrollIfEnabled(el) { const cb = document.getElementById('autoScroll'); if (cb && cb.checked) el.scrollTop = el.scrollHeight; }
+    function updateSseStatus(connected, label) {
+        document.getElementById('sseStatus').className = `w-2.5 h-2.5 rounded-full ${connected ? 'sse-connected' : 'sse-disconnected'}`;
+        document.getElementById('sseStatusText').textContent = label || (connected ? 'Connected' : 'Idle');
+    }
+    function escHtml(str) { const d = document.createElement('div'); d.textContent = str; return d.innerHTML; }
+    function escAttr(str) { return str.replace(/'/g, "\\'").replace(/"/g, '&quot;'); }
+
+    // ── Init ──
+    loadNamespaces();
+    setTimeout(refreshPods, 500);
+    refreshTimer = setInterval(refreshPods, 30000);
+</script>
+</body>
+</html>
